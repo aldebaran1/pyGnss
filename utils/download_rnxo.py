@@ -19,8 +19,6 @@ import platform
 from dateutil import parser
 import urllib.request
 from bs4 import BeautifulSoup
-from earthscope_sdk.auth.device_code_flow import DeviceCodeFlowSimple
-from earthscope_sdk.auth.auth_flow import NoTokensError
 from pathlib import Path
 import ssl
 import wget
@@ -28,6 +26,7 @@ import warnings
 import boto3
 from botocore import UNSIGNED
 from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
 
 ssl._create_default_https_context = ssl._create_unverified_context
 #Change to your preference
@@ -43,7 +42,7 @@ hhindd = ['00', '01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11'
 
 urllist = {'cddis': 'https://cddis.nasa.gov/archive/gnss/data/daily/',
            'cddishr': 'https://cddis.nasa.gov/archive/gnss/data/highrate/',
-           'zcors': 'https://geodesy.noaa.gov/corsdata/rinex/',
+           'zcors': 'noaa-cors-pds',
            'chain': 'https://www.chain-project.net/data/gps/data/daily/',
         #    'chain2': 'https://www.chain-project.net/data/gnss/data/daily/',
            'chainhr': 'https://www.chain-project.net/data/gps/data/highrate/',
@@ -542,6 +541,9 @@ def getRinexObs(date,
             pass
     
     elif db == 'unavco':
+        from earthscope_sdk.auth.device_code_flow import DeviceCodeFlowSimple
+        from earthscope_sdk.auth.auth_flow import NoTokensError
+
         device_flow = DeviceCodeFlowSimple(Path(token_path))
         try:
             # get access token from local path
@@ -694,34 +696,57 @@ def getRinexObs(date,
                 pass
 
     elif db == 'zcors':
-        url = f'{urllist[db]}/{year}/{doy}/'
         if hr:
             if v:
                 print ("CORS does not support highrate data files")
-            return 
-        rxlist = []
-        with urllib.request.urlopen(url) as response:
-            html = response.read().decode('ascii')
-            soup = BeautifulSoup(html, 'html.parser')
-            for link in soup.find_all('a'):
-                if len(link.get('href')[:-1]) == 4:
-                    rxlist.append(link.get('href')[:-1])
+            return
+
+        bucket = urllist[db]
+        prefix = f'rinex/{year}/{doy}/'
         if isinstance(rx, str):
-            irx = np.isin(np.asarray(rxlist), rx)
-            rxlist = list(np.asarray(rxlist)[irx]) if np.sum(irx) > 0 else None
-        
-            
-        if rxlist is not None:
+            rx = [rx]
+        prefixes = [prefix] if rx is None else [
+            f'{prefix}{station}/{station}{doy}0.{Y}'
+            for station in sorted({station.lower() for station in rx})
+        ]
+        s3 = boto3.client('s3', region_name='us-east-1', config=Config(signature_version=UNSIGNED))
+        paginator = s3.get_paginator('list_objects_v2')
+        rxlist = {}
+        for search_prefix in prefixes:
+            for page in paginator.paginate(Bucket=bucket, Prefix=search_prefix):
+                for obj in page.get('Contents', []):
+                    key = obj['Key']
+                    station, _, filename = key[len(prefix):].partition('/')
+                    if len(station) != 4:
+                        continue
+                    stem = f'{station}{doy}0.{Y}'
+                    # Prefer the Hatanaka file when both daily formats are present.
+                    if filename == f'{stem}d.gz' or (filename == f'{stem}o.gz' and station not in rxlist):
+                        rxlist[station] = key
+
+        if not rxlist:
             if v:
-                print ('{} Downloading {} receivers to: {}'.format(db, len(rxlist), odir))
-            for rx in rxlist:
-                path = f"{url}/{rx}/{rx}{doy}0.{Y}d.gz"
-                ofn = f'{odir}{rx}{doy}0.{Y}d.gz'
-                download_request(urlpath=path, filename=ofn, force=force, hr=hr, v=v)
-        else:
-            if v:
-                print ('{} wasnt found'.format(rx))
-            pass
+                print (f'{db} No daily observations found for {date}')
+            return
+
+        if v:
+            print ('{} Downloading {} receivers to: {}'.format(db, len(rxlist), odir))
+        destination = Path(odir)
+        destination.mkdir(parents=True, exist_ok=True)
+        existing = {path.name[:4].lower() for path in destination.iterdir()}
+        for station, key in rxlist.items():
+            filename = key.rsplit('/', 1)[-1]
+            if not force and station.lower() in existing:
+                if v:
+                    print (f'{filename} File already exists')
+                continue
+            try:
+                if v:
+                    print (f'Downloading file: {filename}')
+                s3.download_file(bucket, key, str(destination / filename))
+            except (BotoCoreError, ClientError, OSError) as e:
+                if v:
+                    print (e)
     
     elif db == 'chile':
         """
